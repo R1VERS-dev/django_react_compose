@@ -1,0 +1,1854 @@
+Proyecto Consolidado — Portal IA 
+con React + Django 
+Funcionalidades: Acceso completo (Login/Registro/Recuperación) + Perfil editable 
+avanzado + Subida de CSV + Procesamiento en backend + 3 gráficas renderizadas en 
+frontend 
+Stack: React (SPA) + Django (sesiones/cookies + CSRF) + Docker Compose (Django + 
+Nginx/React con proxy /api/) 
+1) Resultado esperado (criterios de aceptación) 
+Al finalizar, el sistema debe permitir: 
+A) Acceso completo 
+● Pantalla pública de acceso con tres modos: 
+○ Login 
+○ Registro 
+○ Recuperación de contraseña 
+● Todos los formularios deben tener: 
+○ validación en frontend, 
+○ estados UX (loading, error, success), 
+○ feedback visual consistente (inputs inválidos, alertas, botón deshabilitado), 
+○ uso de cookies/sesión (no tokens). 
+B) Perfil editable (formulario largo) 
+● Ruta protegida /profile con: 
+○ vista (read), 
+○ edición (edit) con formulario largo (mínimo 10 campos o 3 secciones), 
+○ validación avanzada en frontend, 
+○ guardado real en backend, 
+○ loader y alerta de éxito/error al guardar. 
+C) Módulo IA (CSV + 3 gráficas) 
+● Ruta protegida /analysis con: 
+○ formulario para subir CSV, 
+○ mínimo 3 botones para procesar (cada botón dispara una acción), 
+○ mínimo 3 gráficas visibles. 
+● Regla crítica: las gráficas se generan en el backend (Python) y el frontend solo 
+muestra el resultado (base64 o URL). 
+2) Backend (Django) — Implementación completa 
+2.1 Crear app api y configurar settings 
+1. Crear la app: 
+python manage.py startapp api 
+2. En settings.py, agregar: 
+INSTALLED_APPS = [ 
+# ... 
+"django.contrib.auth", 
+"django.contrib.contenttypes", 
+"django.contrib.sessions", 
+# ... 
+"api", 
+] 
+# Subida de archivos 
+import os 
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) 
+MEDIA_URL = "/media/" 
+MEDIA_ROOT = os.path.join(BASE_DIR, "media") 
+ 
+# Recomendado (control básico de tamaño) 
+FILE_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024  # 10MB 
+DATA_UPLOAD_MAX_MEMORY_SIZE = 20 * 1024 * 1024  # 20MB 
+Concepto clave: el backend será la “fuente de verdad” para sesión, perfil, 
+datasets y generación de plots. 
+ 
+2.2 Modelos (Profile + Recovery Token + Dataset) 
+�
+�
+ api/models.py 
+import uuid 
+from datetime import timedelta 
+from django.db import models 
+from django.contrib.auth.models import User 
+from django.utils import timezone 
+ 
+ 
+class Profile(models.Model): 
+   PROBLEM_TYPES = [ 
+       ("classification", "Classification"), 
+       ("regression", "Regression"), 
+   ] 
+ 
+   user = models.OneToOneField(User, on_delete=models.CASCADE, 
+related_name="profile") 
+ 
+   # Sección: Identidad / Equipo 
+   full_name = models.CharField(max_length=120, blank=True) 
+   team_name = models.CharField(max_length=120, blank=True) 
+   university_id = models.CharField(max_length=60, blank=True) 
+ 
+   # Sección: Proyecto IA 
+   project_name = models.CharField(max_length=120, blank=True) 
+   dataset_name = models.CharField(max_length=120, blank=True) 
+   target_variable = models.CharField(max_length=120, blank=True) 
+   problem_type = models.CharField(max_length=20, choices=PROBLEM_TYPES, 
+blank=True) 
+   model_choice = models.CharField(max_length=120, blank=True) 
+ 
+   # Sección: Notas 
+   notes = models.TextField(blank=True) 
+ 
+   def to_dict(self): 
+       return { 
+           "username": self.user.username, 
+           "email": self.user.email or "", 
+           "full_name": self.full_name, 
+           "team_name": self.team_name, 
+           "university_id": self.university_id, 
+           "project_name": self.project_name, 
+           "dataset_name": self.dataset_name, 
+           "target_variable": self.target_variable, 
+           "problem_type": self.problem_type, 
+           "model_choice": self.model_choice, 
+           "notes": self.notes, 
+       } 
+ 
+ 
+class PasswordResetToken(models.Model): 
+   user = models.ForeignKey(User, on_delete=models.CASCADE) 
+   token = models.CharField(max_length=64, unique=True) 
+   created_at = models.DateTimeField(auto_now_add=True) 
+   used_at = models.DateTimeField(null=True, blank=True) 
+ 
+   def is_used(self) -> bool: 
+       return self.used_at is not None 
+ 
+   def is_expired(self) -> bool: 
+       return self.created_at < (timezone.now() - timedelta(hours=1)) 
+ 
+ 
+def dataset_upload_path(instance, filename: str) -> str: 
+   return f"datasets/user_{instance.user_id}/{instance.dataset_id}/{filename}" 
+ 
+ 
+class UploadedDataset(models.Model): 
+   dataset_id = models.UUIDField(default=uuid.uuid4, editable=False, unique=True) 
+   user = models.ForeignKey(User, on_delete=models.CASCADE) 
+   original_name = models.CharField(max_length=255) 
+   file = models.FileField(upload_to=dataset_upload_path) 
+   created_at = models.DateTimeField(auto_now_add=True) 
+ 
+   def to_dict(self): 
+       return { 
+           "dataset_id": str(self.dataset_id), 
+           "filename": self.original_name, 
+           "created_at": self.created_at.isoformat(), 
+       } 
+Crear migraciones: 
+python manage.py makemigrations 
+python manage.py migrate 
+ 
+2.3 Utilidades: parseo JSON + respuesta de error 
+�
+�
+ api/utils.py 
+import json 
+from django.http import JsonResponse 
+ 
+ 
+def parse_json(request): 
+   try: 
+       raw = request.body.decode("utf-8") if request.body else "{}" 
+       return json.loads(raw or "{}") 
+   except Exception: 
+       raise ValueError("Invalid JSON body") 
+ 
+ 
+def json_error(message: str, status: int = 400, **extra): 
+   payload = {"detail": message} 
+   payload.update(extra) 
+   return JsonResponse(payload, status=status) 
+ 
+2.4 Auth: csrf / me / login / logout / register / recovery 
+�
+�
+ api/views_auth.py 
+import secrets 
+from django.conf import settings 
+from django.http import JsonResponse 
+from django.views.decorators.http import require_http_methods 
+from django.views.decorators.csrf import ensure_csrf_cookie 
+from django.contrib.auth import authenticate, login, logout 
+from django.contrib.auth.models import User 
+ 
+from .models import Profile, PasswordResetToken 
+from .utils import parse_json, json_error 
+ 
+ 
+@ensure_csrf_cookie 
+@require_http_methods(["GET"]) 
+def csrf_view(request): 
+   # Solo asegura que se envíe la cookie "csrftoken" 
+   return JsonResponse({"detail": "CSRF cookie set"}) 
+ 
+ 
+@require_http_methods(["GET"]) 
+def me_view(request): 
+   if not request.user.is_authenticated: 
+       return json_error("Not authenticated", status=401) 
+ 
+   # Asegura perfil existente 
+   Profile.objects.get_or_create(user=request.user) 
+ 
+   return JsonResponse({ 
+       "username": request.user.username, 
+       "email": request.user.email or "", 
+   }) 
+ 
+ 
+@require_http_methods(["POST"]) 
+def login_view(request): 
+   try: 
+       data = parse_json(request) 
+   except ValueError: 
+       return json_error("Invalid JSON") 
+ 
+   username = (data.get("username") or "").strip() 
+   password = data.get("password") or "" 
+ 
+   if not username or not password: 
+       return json_error("username and password are required", status=400) 
+ 
+   user = authenticate(request, username=username, password=password) 
+   if not user: 
+       return json_error("Invalid credentials", status=401) 
+ 
+   login(request, user) 
+   Profile.objects.get_or_create(user=user) 
+   return JsonResponse({"detail": "Logged in"}) 
+ 
+ 
+@require_http_methods(["POST"]) 
+def logout_view(request): 
+   if request.user.is_authenticated: 
+       logout(request) 
+   return JsonResponse({"detail": "Logged out"}) 
+ 
+ 
+@require_http_methods(["POST"]) 
+def register_view(request): 
+   try: 
+       data = parse_json(request) 
+   except ValueError: 
+       return json_error("Invalid JSON") 
+ 
+   username = (data.get("username") or "").strip() 
+   email = (data.get("email") or "").strip() 
+   password1 = data.get("password1") or "" 
+   password2 = data.get("password2") or "" 
+ 
+   if not username or len(username) < 3: 
+       return json_error("username must be at least 3 characters", status=400) 
+   if email and "@" not in email: 
+       return json_error("email is invalid", status=400) 
+   if not password1 or len(password1) < 6: 
+       return json_error("password must be at least 6 characters", status=400) 
+   if password1 != password2: 
+       return json_error("passwords do not match", status=400) 
+   if User.objects.filter(username=username).exists(): 
+       return json_error("username already exists", status=400) 
+ 
+   user = User.objects.create_user(username=username, email=email, 
+password=password1) 
+   Profile.objects.get_or_create(user=user) 
+ 
+   # En proyecto académico, se puede auto-loguear para UX: 
+   login(request, user) 
+ 
+   return JsonResponse({"detail": "Registered", "username": username}, status=201) 
+ 
+ 
+@require_http_methods(["POST"]) 
+def recovery_request_view(request): 
+   """ 
+   Flujo académico: 
+   - Recibe email 
+   - Si existe usuario, genera token y lo guarda 
+   - Devuelve siempre un mensaje genérico 
+   - En DEBUG, también devuelve token para pruebas 
+   """ 
+   try: 
+       data = parse_json(request) 
+   except ValueError: 
+       return json_error("Invalid JSON") 
+ 
+   email = (data.get("email") or "").strip() 
+   if not email or "@" not in email: 
+       return json_error("email is required", status=400) 
+ 
+   user = User.objects.filter(email=email).first() 
+   token_value = None 
+ 
+   if user: 
+       token_value = secrets.token_hex(16)  # 32 chars hex 
+       PasswordResetToken.objects.create(user=user, token=token_value) 
+ 
+   payload = {"detail": "If the account exists, a recovery token was generated."} 
+   if settings.DEBUG and token_value: 
+       payload["token"] = token_value  # solo para pruebas en dev 
+ 
+   return JsonResponse(payload) 
+ 
+ 
+@require_http_methods(["POST"]) 
+def recovery_confirm_view(request): 
+   try: 
+       data = parse_json(request) 
+   except ValueError: 
+       return json_error("Invalid JSON") 
+ 
+   token = (data.get("token") or "").strip() 
+   new_password = data.get("new_password") or "" 
+ 
+   if not token: 
+       return json_error("token is required", status=400) 
+   if not new_password or len(new_password) < 6: 
+       return json_error("new_password must be at least 6 characters", status=400) 
+ 
+   reset = PasswordResetToken.objects.filter(token=token).first() 
+   if not reset: 
+       return json_error("Invalid token", status=400) 
+   if reset.is_used(): 
+       return json_error("Token already used", status=400) 
+   if reset.is_expired(): 
+       return json_error("Token expired", status=400) 
+ 
+   user = reset.user 
+   user.set_password(new_password) 
+   user.save() 
+ 
+   reset.used_at = timezone.now() 
+   reset.save() 
+ 
+   return JsonResponse({"detail": "Password updated"}) 
+Conceptos clave 
+● El endpoint /api/auth/csrf/ se usa para asegurar cookie csrftoken. 
+ 
+● En métodos POST/PATCH el frontend debe enviar X-CSRFToken. 
+ 
+● El flujo recovery es académico: en DEBUG puede devolver el token para probar UX. 
+ 
+ 
+2.5 Perfil: GET + PATCH con validación 
+�
+�
+ api/views_profile.py 
+from django.http import JsonResponse 
+from django.views.decorators.http import require_http_methods 
+from django.contrib.auth.decorators import login_required 
+ 
+from .models import Profile 
+from .utils import parse_json, json_error 
+ 
+ 
+def validate_profile_payload(payload: dict): 
+   errors = {} 
+ 
+   # Reglas mínimas (se pueden endurecer) 
+   project_name = (payload.get("project_name") or "").strip() 
+   dataset_name = (payload.get("dataset_name") or "").strip() 
+   target_variable = (payload.get("target_variable") or "").strip() 
+   problem_type = (payload.get("problem_type") or "").strip() 
+   notes = payload.get("notes") or "" 
+   email = (payload.get("email") or "").strip() 
+ 
+   if project_name and len(project_name) < 3: 
+       errors["project_name"] = "Min 3 characters" 
+   if dataset_name and len(dataset_name) < 3: 
+       errors["dataset_name"] = "Min 3 characters" 
+   if target_variable and len(target_variable) < 2: 
+       errors["target_variable"] = "Min 2 characters" 
+ 
+   if problem_type and problem_type not in ("classification", "regression"): 
+       errors["problem_type"] = "Must be classification or regression" 
+ 
+   if notes and len(notes) > 500: 
+       errors["notes"] = "Max 500 characters" 
+ 
+   if email and "@" not in email: 
+       errors["email"] = "Invalid email" 
+ 
+   return errors 
+ 
+ 
+@login_required 
+@require_http_methods(["GET", "PATCH"]) 
+def profile_view(request): 
+   profile, _ = Profile.objects.get_or_create(user=request.user) 
+ 
+   if request.method == "GET": 
+       return JsonResponse(profile.to_dict()) 
+ 
+   # PATCH 
+   try: 
+       payload = parse_json(request) 
+   except ValueError: 
+       return json_error("Invalid JSON") 
+ 
+   errors = validate_profile_payload(payload) 
+   if errors: 
+       return json_error("Validation error", status=400, errors=errors) 
+ 
+   # Actualiza campos de Profile 
+   for field in [ 
+       "full_name", 
+       "team_name", 
+       "university_id", 
+       "project_name", 
+       "dataset_name", 
+       "target_variable", 
+       "problem_type", 
+       "model_choice", 
+       "notes", 
+   ]: 
+       if field in payload: 
+           setattr(profile, field, (payload.get(field) or "").strip() if isinstance(payload.get(field), str) 
+else payload.get(field)) 
+ 
+   profile.save() 
+ 
+   # Email vive en User (si viene, se actualiza) 
+   if "email" in payload: 
+       request.user.email = (payload.get("email") or "").strip() 
+       request.user.save() 
+ 
+   return JsonResponse({"detail": "Profile updated", "profile": profile.to_dict()}) 
+ 
+2.6 CSV + plots: upload + meta + 3 endpoints de gráficas 
+Instalar dependencias en backend: 
+pip install pandas matplotlib numpy 
+�
+�
+api/views_data.py 
+import base64 
+import io 
+import pandas as pd 
+import numpy as np 
+import matplotlib 
+matplotlib.use("Agg")  # necesario en server/docker 
+import matplotlib.pyplot as plt 
+from django.http import JsonResponse 
+from django.views.decorators.http import require_http_methods 
+from django.contrib.auth.decorators import login_required 
+from .models import UploadedDataset 
+from .utils import json_error 
+def _get_dataset_or_404(user, dataset_id): 
+ds = UploadedDataset.objects.filter(user=user, dataset_id=dataset_id).first() 
+return ds 
+def _load_df(dataset: UploadedDataset) -> pd.DataFrame: 
+# Se asume CSV; cada equipo puede extender a separadores o encoding 
+return pd.read_csv(dataset.file.path) 
+def _fig_to_base64(fig) -> str: 
+buf = io.BytesIO() 
+fig.savefig(buf, format="png", bbox_inches="tight", dpi=130) 
+plt.close(fig) 
+buf.seek(0) 
+return base64.b64encode(buf.read()).decode("utf-8") 
+@login_required 
+@require_http_methods(["POST"]) 
+def upload_csv_view(request): 
+if "file" not in request.FILES: 
+       return json_error("file is required", status=400) 
+ 
+   f = request.FILES["file"] 
+   name = f.name or "data.csv" 
+   if not name.lower().endswith(".csv"): 
+       return json_error("Only .csv files are allowed", status=400) 
+ 
+   ds = UploadedDataset.objects.create( 
+       user=request.user, 
+       original_name=name, 
+       file=f, 
+   ) 
+ 
+   # Meta rápida (para UI). Si el archivo es muy grande, se puede limitar. 
+   try: 
+       df = _load_df(ds) 
+       cols = list(df.columns) 
+       numeric_cols = list(df.select_dtypes(include=[np.number]).columns) 
+       n_rows, n_cols = int(df.shape[0]), int(df.shape[1]) 
+   except Exception as e: 
+       ds.delete() 
+       return json_error(f"Could not read CSV: {str(e)}", status=400) 
+ 
+   return JsonResponse({ 
+       "dataset_id": str(ds.dataset_id), 
+       "filename": name, 
+       "n_rows": n_rows, 
+       "n_cols": n_cols, 
+       "columns": cols, 
+       "numeric_columns": numeric_cols, 
+   }) 
+ 
+ 
+@login_required 
+@require_http_methods(["GET"]) 
+def dataset_meta_view(request, dataset_id): 
+   ds = _get_dataset_or_404(request.user, dataset_id) 
+   if not ds: 
+       return json_error("Dataset not found", status=404) 
+ 
+   try: 
+       df = _load_df(ds) 
+       cols = list(df.columns) 
+       numeric_cols = list(df.select_dtypes(include=[np.number]).columns) 
+       n_rows, n_cols = int(df.shape[0]), int(df.shape[1]) 
+   except Exception as e: 
+       return json_error(f"Could not read CSV: {str(e)}", status=400) 
+ 
+   return JsonResponse({ 
+       "dataset_id": str(ds.dataset_id), 
+       "filename": ds.original_name, 
+       "n_rows": n_rows, 
+       "n_cols": n_cols, 
+       "columns": cols, 
+       "numeric_columns": numeric_cols, 
+   }) 
+ 
+ 
+@login_required 
+@require_http_methods(["GET"]) 
+def plot_missing_view(request, dataset_id): 
+   ds = _get_dataset_or_404(request.user, dataset_id) 
+   if not ds: 
+       return json_error("Dataset not found", status=404) 
+ 
+   df = _load_df(ds) 
+   missing = df.isna().sum().sort_values(ascending=False) 
+ 
+   fig = plt.figure() 
+   ax = fig.add_subplot(111) 
+   missing.plot(kind="bar", ax=ax) 
+   ax.set_title("Missing values per column") 
+   ax.set_xlabel("Column") 
+   ax.set_ylabel("Missing count") 
+   fig.tight_layout() 
+ 
+   return JsonResponse({ 
+       "title": "Missing values per column", 
+       "image_base64": _fig_to_base64(fig), 
+   }) 
+ 
+ 
+@login_required 
+@require_http_methods(["GET"]) 
+def plot_histogram_view(request, dataset_id): 
+   ds = _get_dataset_or_404(request.user, dataset_id) 
+   if not ds: 
+       return json_error("Dataset not found", status=404) 
+ 
+   col = (request.GET.get("col") or "").strip() 
+   if not col: 
+       return json_error("Query param 'col' is required", status=400) 
+ 
+   df = _load_df(ds) 
+   if col not in df.columns: 
+       return json_error(f"Column '{col}' not found", status=400) 
+ 
+   if not np.issubdtype(df[col].dropna().dtype, np.number): 
+       return json_error(f"Column '{col}' is not numeric", status=400) 
+ 
+   fig = plt.figure() 
+   ax = fig.add_subplot(111) 
+   ax.hist(df[col].dropna().values, bins=25) 
+   ax.set_title(f"Histogram: {col}") 
+   ax.set_xlabel(col) 
+   ax.set_ylabel("Frequency") 
+   fig.tight_layout() 
+ 
+   return JsonResponse({ 
+       "title": f"Histogram: {col}", 
+       "image_base64": _fig_to_base64(fig), 
+   }) 
+ 
+ 
+@login_required 
+@require_http_methods(["GET"]) 
+def plot_correlation_view(request, dataset_id): 
+   ds = _get_dataset_or_404(request.user, dataset_id) 
+   if not ds: 
+       return json_error("Dataset not found", status=404) 
+ 
+   df = _load_df(ds) 
+   num = df.select_dtypes(include=[np.number]) 
+   if num.shape[1] < 2: 
+       return json_error("Not enough numeric columns for correlation", status=400) 
+ 
+   corr = num.corr(numeric_only=True) 
+ 
+   fig = plt.figure() 
+   ax = fig.add_subplot(111) 
+   im = ax.imshow(corr.values) 
+   ax.set_title("Correlation heatmap (numeric columns)") 
+   ax.set_xticks(range(len(corr.columns))) 
+   ax.set_yticks(range(len(corr.columns))) 
+   ax.set_xticklabels(corr.columns, rotation=90, fontsize=8) 
+   ax.set_yticklabels(corr.columns, fontsize=8) 
+   fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04) 
+   fig.tight_layout() 
+ 
+   return JsonResponse({ 
+       "title": "Correlation heatmap", 
+       "image_base64": _fig_to_base64(fig), 
+   }) 
+Guía para proyectos diferentes: cada equipo puede reemplazar la lógica 
+interna de estas 3 gráficas por las gráficas propias de su análisis, sin cambiar 
+el contrato: el backend devuelve { title, image_base64 }. 
+2.7 URLs del backend 
+�
+�
+ api/urls.py 
+from django.urls import path 
+from .views_auth import ( 
+   csrf_view, me_view, login_view, logout_view, 
+   register_view, recovery_request_view, recovery_confirm_view 
+) 
+from .views_profile import profile_view 
+from .views_data import ( 
+   upload_csv_view, dataset_meta_view, 
+   plot_missing_view, plot_histogram_view, plot_correlation_view 
+) 
+ 
+urlpatterns = [ 
+   # Auth 
+   path("auth/csrf/", csrf_view), 
+   path("auth/me/", me_view), 
+   path("auth/login/", login_view), 
+   path("auth/logout/", logout_view), 
+   path("auth/register/", register_view), 
+   path("auth/recovery/request/", recovery_request_view), 
+   path("auth/recovery/confirm/", recovery_confirm_view), 
+ 
+   # Profile 
+   path("profile/", profile_view), 
+ 
+   # Data / Analysis 
+   path("data/upload/", upload_csv_view), 
+   path("data/<uuid:dataset_id>/meta/", dataset_meta_view), 
+   path("data/<uuid:dataset_id>/plot/missing/", plot_missing_view), 
+   path("data/<uuid:dataset_id>/plot/histogram/", plot_histogram_view), 
+   path("data/<uuid:dataset_id>/plot/correlation/", plot_correlation_view), 
+] 
+�
+�
+ project/urls.py (archivo principal del proyecto Django) 
+from django.contrib import admin 
+from django.urls import path, include 
+ 
+urlpatterns = [ 
+   path("admin/", admin.site.urls), 
+   path("api/", include("api.urls")), 
+] 
+3) Frontend (React) — Implementación completa 
+Access.jsx 
+�
+�
+src/pages/Access.jsx 
+import { useMemo, useState } from "react"; 
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom"; 
+import { ApiError } from "../services/api"; 
+import { useAuth } from "../context/AuthContext"; 
+import Alert from "../components/ui/Alert"; 
+import Spinner from "../components/ui/Spinner"; 
+import TextField from "../components/ui/TextField"; 
+import { registerUser, requestRecovery, confirmRecovery } from "../services/auth"; 
+function safeNext(next) { 
+if (!next || typeof next !== "string") return "/dashboard"; 
+if (!next.startsWith("/")) return "/dashboard"; 
+if (next.startsWith("//")) return "/dashboard"; 
+return next; 
+} 
+function validateLogin({ username, password }) { 
+const e = {}; 
+if (!username.trim()) e.username = "Username is required"; 
+if (!password) e.password = "Password is required"; 
+return e; 
+} 
+function validateRegister({ username, email, password1, password2 }) { 
+const e = {}; 
+if (!username.trim() || username.trim().length < 3) e.username = "Min 3 characters"; 
+if (email && !email.includes("@")) e.email = "Invalid email"; 
+if (!password1 || password1.length < 6) e.password1 = "Min 6 characters"; 
+if (password1 !== password2) e.password2 = "Passwords do not match"; 
+return e; 
+} 
+function validateRecoveryRequest({ email }) { 
+const e = {}; 
+if (!email.trim() || !email.includes("@")) e.email = "Valid email is required"; 
+return e; 
+} 
+function validateRecoveryConfirm({ token, new_password }) { 
+const e = {}; 
+if (!token.trim()) e.token = "Token is required"; 
+if (!new_password || new_password.length < 6) e.new_password = "Min 6 characters"; 
+return e; 
+} 
+export default function Access() { 
+const { login, status } = useAuth(); 
+const navigate = useNavigate(); 
+const [sp] = useSearchParams(); 
+const modeParam = sp.get("mode") || "login"; // login | register | recovery 
+const nextPath = safeNext(sp.get("next")); 
+const [mode, setMode] = useState(modeParam); 
+// LOGIN state 
+const [loginForm, setLoginForm] = useState({ username: "", password: "" }); 
+const [loginTouched, setLoginTouched] = useState({ username: false, password: false }); 
+// REGISTER state 
+const [regForm, setRegForm] = useState({ username: "", email: "", password1: "", 
+password2: "" }); 
+const [regTouched, setRegTouched] = useState({ username: false, email: false, password1: 
+false, password2: false }); 
+// RECOVERY state 
+const [recStep, setRecStep] = useState("request"); // request | confirm 
+const [recReq, setRecReq] = useState({ email: "" }); 
+const [recReqTouched, setRecReqTouched] = useState({ email: false }); 
+const [recConf, setRecConf] = useState({ token: "", new_password: "" }); 
+const [recConfTouched, setRecConfTouched] = useState({ token: false, new_password: 
+false }); 
+// Common UX state 
+const [loading, setLoading] = useState(false); 
+const [message, setMessage] = useState(null); // success info 
+const [error, setError] = useState(null); 
+const loginErrors = useMemo(() => validateLogin(loginForm), [loginForm]); 
+const regErrors = useMemo(() => validateRegister(regForm), [regForm]); 
+const recReqErrors = useMemo(() => validateRecoveryRequest(recReq), [recReq]); 
+const recConfErrors = useMemo(() => validateRecoveryConfirm(recConf), [recConf]); 
+ 
+ // Mientras se verifica sesión al cargar 
+ if (status === "checking") { 
+   return ( 
+     <div className="container py-5"> 
+       <div className="d-flex align-items-center gap-2"> 
+         <Spinner /> 
+         <span>Checking session...</span> 
+       </div> 
+     </div> 
+   ); 
+ } 
+ 
+ // Si ya está autenticado, se redirige 
+ if (status === "authed") { 
+   return <Navigate to={nextPath} replace />; 
+ } 
+ 
+ function selectMode(newMode) { 
+   setError(null); 
+   setMessage(null); 
+   setMode(newMode); 
+   navigate(`/access?mode=${newMode}&next=${encodeURIComponent(nextPath)}`, { 
+replace: true }); 
+ } 
+ 
+ async function submitLogin(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setLoginTouched({ username: true, password: true }); 
+ 
+   const eNow = validateLogin(loginForm); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     await login(loginForm.username, loginForm.password); 
+     navigate(nextPath, { replace: true }); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ async function submitRegister(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setRegTouched({ username: true, email: true, password1: true, password2: true }); 
+ 
+   const eNow = validateRegister(regForm); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     await registerUser(regForm); 
+     setMessage("Account created. Redirecting..."); 
+     // Como el backend auto-loguea en register, basta con redirigir: 
+     navigate(nextPath, { replace: true }); 
+   } catch (err) { 
+     if (err instanceof ApiError && err.data?.errors) { 
+       setError("Validation error. Check fields."); 
+     } else { 
+       setError(err instanceof ApiError ? err.message : "Network error"); 
+     } 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ async function submitRecoveryRequest(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setRecReqTouched({ email: true }); 
+ 
+   const eNow = validateRecoveryRequest(recReq); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     const res = await requestRecovery(recReq.email); 
+     setMessage(res.detail); 
+ 
+     // En DEBUG, el backend puede devolver token para pruebas: 
+     if (res.token) { 
+       setRecConf((p) => ({ ...p, token: res.token })); 
+     } 
+ 
+     setRecStep("confirm"); 
+     setMessage("Recovery token generated. Confirm new password."); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ async function submitRecoveryConfirm(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setRecConfTouched({ token: true, new_password: true }); 
+ 
+   const eNow = validateRecoveryConfirm(recConf); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     const res = await confirmRecovery(recConf.token, recConf.new_password); 
+     setMessage(res.detail); 
+ 
+     // Volver a login 
+     setRecStep("request"); 
+     setRecReq({ email: "" }); 
+     setRecConf({ token: "", new_password: "" }); 
+     selectMode("login"); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ return ( 
+   <div className="container py-5" style={{ maxWidth: 720 }}> 
+     <div className="card shadow-sm"> 
+       <div className="card-body p-4"> 
+         <h2 className="mb-1">Access</h2> 
+         <p className="text-muted mb-3">Login, create account, or recover access.</p> 
+ 
+         <div className="d-flex gap-2 mb-4"> 
+           <button className={`btn ${mode === "login" ? "btn-primary" : "btn-outline-primary"}`} 
+onClick={() => selectMode("login")}> 
+             Login 
+           </button> 
+           <button className={`btn ${mode === "register" ? "btn-primary" : 
+"btn-outline-primary"}`} onClick={() => selectMode("register")}> 
+             Register 
+           </button> 
+           <button className={`btn ${mode === "recovery" ? "btn-primary" : 
+"btn-outline-primary"}`} onClick={() => selectMode("recovery")}> 
+             Recovery 
+           </button> 
+         </div> 
+ 
+         {error && ( 
+           <Alert variant="danger" title="Error"> 
+             {error} 
+           </Alert> 
+         )} 
+         {message && ( 
+           <Alert variant="success" title="Info"> 
+             {message} 
+           </Alert> 
+         )} 
+ 
+         {/* LOGIN */} 
+         {mode === "login" && ( 
+           <form onSubmit={submitLogin}> 
+             <TextField 
+               id="login_username" 
+               label="Username" 
+               value={loginForm.username} 
+               onChange={(e) => setLoginForm((p) => ({ ...p, username: e.target.value }))} 
+               onBlur={() => setLoginTouched((p) => ({ ...p, username: true }))} 
+               error={loginErrors.username} 
+               touched={loginTouched.username} 
+               autoComplete="username" 
+             /> 
+ 
+             <TextField 
+               id="login_password" 
+               label="Password" 
+               type="password" 
+               value={loginForm.password} 
+               onChange={(e) => setLoginForm((p) => ({ ...p, password: e.target.value }))} 
+               onBlur={() => setLoginTouched((p) => ({ ...p, password: true }))} 
+               error={loginErrors.password} 
+               touched={loginTouched.password} 
+               autoComplete="current-password" 
+             /> 
+ 
+             <button className="btn btn-primary w-100" disabled={loading}> 
+               {loading ? ( 
+                 <span className="d-inline-flex align-items-center gap-2"> 
+                   <Spinner /> Signing in... 
+                 </span> 
+               ) : ( 
+                 "Sign in" 
+               )} 
+             </button> 
+ 
+             <div className="small text-muted mt-3"> 
+               After login it will redirect to: <code>{nextPath}</code> 
+             </div> 
+           </form> 
+         )} 
+ 
+         {/* REGISTER */} 
+         {mode === "register" && ( 
+           <form onSubmit={submitRegister}> 
+             <TextField 
+               id="reg_username" 
+               label="Username" 
+               value={regForm.username} 
+               onChange={(e) => setRegForm((p) => ({ ...p, username: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, username: true }))} 
+               error={regErrors.username} 
+               touched={regTouched.username} 
+               autoComplete="username" 
+             /> 
+ 
+             <TextField 
+               id="reg_email" 
+               label="Email (optional)" 
+               value={regForm.email} 
+               onChange={(e) => setRegForm((p) => ({ ...p, email: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, email: true }))} 
+               error={regErrors.email} 
+               touched={regTouched.email} 
+               autoComplete="email" 
+             /> 
+ 
+             <TextField 
+               id="reg_password1" 
+               label="Password" 
+               type="password" 
+               value={regForm.password1} 
+               onChange={(e) => setRegForm((p) => ({ ...p, password1: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, password1: true }))} 
+               error={regErrors.password1} 
+               touched={regTouched.password1} 
+             /> 
+ 
+             <TextField 
+               id="reg_password2" 
+               label="Confirm password" 
+               type="password" 
+               value={regForm.password2} 
+               onChange={(e) => setRegForm((p) => ({ ...p, password2: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, password2: true }))} 
+               error={regErrors.password2} 
+               touched={regTouched.password2} 
+             /> 
+ 
+             <button className="btn btn-primary w-100" disabled={loading}> 
+               {loading ? ( 
+                 <span className="d-inline-flex align-items-center gap-2"> 
+                   <Spinner /> Creating account... 
+                 </span> 
+               ) : ( 
+                 "Create account" 
+               )} 
+             </button> 
+           </form> 
+         )} 
+ 
+         {/* RECOVERY */} 
+         {mode === "recovery" && ( 
+           <div> 
+             {recStep === "request" && ( 
+               <form onSubmit={submitRecoveryRequest}> 
+                 <TextField 
+                   id="rec_email" 
+                   label="Email" 
+                   value={recReq.email} 
+                   onChange={(e) => setRecReq({ email: e.target.value })} 
+                   onBlur={() => setRecReqTouched({ email: true })} 
+                   error={recReqErrors.email} 
+                   touched={recReqTouched.email} 
+                   autoComplete="email" 
+                 /> 
+ 
+                 <button className="btn btn-primary w-100" disabled={loading}> 
+                   {loading ? ( 
+                     <span className="d-inline-flex align-items-center gap-2"> 
+                       <Spinner /> Requesting token... 
+                     </span> 
+                   ) : ( 
+                     "Request recovery token" 
+                   )} 
+                 </button> 
+               </form> 
+             )} 
+ 
+             {recStep === "confirm" && ( 
+               <form onSubmit={submitRecoveryConfirm}> 
+                 <TextField 
+                   id="rec_token" 
+                   label="Token" 
+                   value={recConf.token} 
+                   onChange={(e) => setRecConf((p) => ({ ...p, token: e.target.value }))} 
+                   onBlur={() => setRecConfTouched((p) => ({ ...p, token: true }))} 
+                   error={recConfErrors.token} 
+                   touched={recConfTouched.token} 
+                 /> 
+ 
+                 <TextField 
+                   id="rec_newpass" 
+                   label="New password" 
+                   type="password" 
+                   value={recConf.new_password} 
+                   onChange={(e) => setRecConf((p) => ({ ...p, new_password: e.target.value }))} 
+                   onBlur={() => setRecConfTouched((p) => ({ ...p, new_password: true }))} 
+                   error={recConfErrors.new_password} 
+                   touched={recConfTouched.new_password} 
+                 /> 
+ 
+                 <button className="btn btn-primary w-100" disabled={loading}> 
+                   {loading ? ( 
+                     <span className="d-inline-flex align-items-center gap-2"> 
+                       <Spinner /> Updating password... 
+                     </span> 
+                   ) : ( 
+                     "Confirm new password" 
+                   )} 
+                 </button> 
+ 
+                 <button 
+                   type="button" 
+                   className="btn btn-link mt-2" 
+                   onClick={() => setRecStep("request")} 
+                 > 
+                   Back to request token 
+                 </button> 
+               </form> 
+             )} 
+           </div> 
+         )} 
+       </div> 
+     </div> 
+   </div> 
+ ); 
+} 
+5) Perfil editable: 
+Access.jsx 
+�
+�
+src/pages/Access.jsx 
+import { useMemo, useState } from "react"; 
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom"; 
+import { ApiError } from "../services/api"; 
+import { useAuth } from "../context/AuthContext"; 
+import Alert from "../components/ui/Alert"; 
+import Spinner from "../components/ui/Spinner"; 
+import TextField from "../components/ui/TextField"; 
+import { registerUser, requestRecovery, confirmRecovery } from "../services/auth"; 
+function safeNext(next) { 
+if (!next || typeof next !== "string") return "/dashboard"; 
+if (!next.startsWith("/")) return "/dashboard"; 
+if (next.startsWith("//")) return "/dashboard"; 
+return next; 
+} 
+function validateLogin({ username, password }) { 
+const e = {}; 
+if (!username.trim()) e.username = "Username is required"; 
+if (!password) e.password = "Password is required"; 
+return e; 
+} 
+function validateRegister({ username, email, password1, password2 }) { 
+const e = {}; 
+if (!username.trim() || username.trim().length < 3) e.username = "Min 3 characters"; 
+if (email && !email.includes("@")) e.email = "Invalid email"; 
+if (!password1 || password1.length < 6) e.password1 = "Min 6 characters"; 
+if (password1 !== password2) e.password2 = "Passwords do not match"; 
+return e; 
+} 
+function validateRecoveryRequest({ email }) { 
+const e = {}; 
+if (!email.trim() || !email.includes("@")) e.email = "Valid email is required"; 
+return e; 
+} 
+function validateRecoveryConfirm({ token, new_password }) { 
+const e = {}; 
+if (!token.trim()) e.token = "Token is required"; 
+if (!new_password || new_password.length < 6) e.new_password = "Min 6 characters"; 
+return e; 
+} 
+export default function Access() { 
+const { login, status } = useAuth(); 
+const navigate = useNavigate(); 
+const [sp] = useSearchParams(); 
+const modeParam = sp.get("mode") || "login"; // login | register | recovery 
+const nextPath = safeNext(sp.get("next")); 
+const [mode, setMode] = useState(modeParam); 
+// LOGIN state 
+const [loginForm, setLoginForm] = useState({ username: "", password: "" }); 
+const [loginTouched, setLoginTouched] = useState({ username: false, password: false }); 
+// REGISTER state 
+const [regForm, setRegForm] = useState({ username: "", email: "", password1: "", 
+password2: "" }); 
+const [regTouched, setRegTouched] = useState({ username: false, email: false, password1: 
+false, password2: false }); 
+// RECOVERY state 
+const [recStep, setRecStep] = useState("request"); // request | confirm 
+const [recReq, setRecReq] = useState({ email: "" }); 
+const [recReqTouched, setRecReqTouched] = useState({ email: false }); 
+const [recConf, setRecConf] = useState({ token: "", new_password: "" }); 
+const [recConfTouched, setRecConfTouched] = useState({ token: false, new_password: 
+false }); 
+// Common UX state 
+const [loading, setLoading] = useState(false); 
+const [message, setMessage] = useState(null); // success info 
+const [error, setError] = useState(null); 
+const loginErrors = useMemo(() => validateLogin(loginForm), [loginForm]); 
+const regErrors = useMemo(() => validateRegister(regForm), [regForm]); 
+const recReqErrors = useMemo(() => validateRecoveryRequest(recReq), [recReq]); 
+const recConfErrors = useMemo(() => validateRecoveryConfirm(recConf), [recConf]); 
+ 
+ // Mientras se verifica sesión al cargar 
+ if (status === "checking") { 
+   return ( 
+     <div className="container py-5"> 
+       <div className="d-flex align-items-center gap-2"> 
+         <Spinner /> 
+         <span>Checking session...</span> 
+       </div> 
+     </div> 
+   ); 
+ } 
+ 
+ // Si ya está autenticado, se redirige 
+ if (status === "authed") { 
+   return <Navigate to={nextPath} replace />; 
+ } 
+ 
+ function selectMode(newMode) { 
+   setError(null); 
+   setMessage(null); 
+   setMode(newMode); 
+   navigate(`/access?mode=${newMode}&next=${encodeURIComponent(nextPath)}`, { 
+replace: true }); 
+ } 
+ 
+ async function submitLogin(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setLoginTouched({ username: true, password: true }); 
+ 
+   const eNow = validateLogin(loginForm); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     await login(loginForm.username, loginForm.password); 
+     navigate(nextPath, { replace: true }); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ async function submitRegister(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setRegTouched({ username: true, email: true, password1: true, password2: true }); 
+ 
+   const eNow = validateRegister(regForm); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     await registerUser(regForm); 
+     setMessage("Account created. Redirecting..."); 
+     // Como el backend auto-loguea en register, basta con redirigir: 
+     navigate(nextPath, { replace: true }); 
+   } catch (err) { 
+     if (err instanceof ApiError && err.data?.errors) { 
+       setError("Validation error. Check fields."); 
+     } else { 
+       setError(err instanceof ApiError ? err.message : "Network error"); 
+     } 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ async function submitRecoveryRequest(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setRecReqTouched({ email: true }); 
+ 
+   const eNow = validateRecoveryRequest(recReq); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     const res = await requestRecovery(recReq.email); 
+     setMessage(res.detail); 
+ 
+     // En DEBUG, el backend puede devolver token para pruebas: 
+     if (res.token) { 
+       setRecConf((p) => ({ ...p, token: res.token })); 
+     } 
+ 
+     setRecStep("confirm"); 
+     setMessage("Recovery token generated. Confirm new password."); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ async function submitRecoveryConfirm(e) { 
+   e.preventDefault(); 
+   setError(null); 
+   setMessage(null); 
+   setRecConfTouched({ token: true, new_password: true }); 
+ 
+   const eNow = validateRecoveryConfirm(recConf); 
+   if (Object.keys(eNow).length) return; 
+ 
+   try { 
+     setLoading(true); 
+     const res = await confirmRecovery(recConf.token, recConf.new_password); 
+     setMessage(res.detail); 
+ 
+     // Volver a login 
+     setRecStep("request"); 
+     setRecReq({ email: "" }); 
+     setRecConf({ token: "", new_password: "" }); 
+     selectMode("login"); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setLoading(false); 
+   } 
+ } 
+ 
+ return ( 
+   <div className="container py-5" style={{ maxWidth: 720 }}> 
+     <div className="card shadow-sm"> 
+       <div className="card-body p-4"> 
+         <h2 className="mb-1">Access</h2> 
+         <p className="text-muted mb-3">Login, create account, or recover access.</p> 
+ 
+         <div className="d-flex gap-2 mb-4"> 
+           <button className={`btn ${mode === "login" ? "btn-primary" : "btn-outline-primary"}`} 
+onClick={() => selectMode("login")}> 
+             Login 
+           </button> 
+           <button className={`btn ${mode === "register" ? "btn-primary" : 
+"btn-outline-primary"}`} onClick={() => selectMode("register")}> 
+             Register 
+           </button> 
+           <button className={`btn ${mode === "recovery" ? "btn-primary" : 
+"btn-outline-primary"}`} onClick={() => selectMode("recovery")}> 
+             Recovery 
+           </button> 
+         </div> 
+ 
+         {error && ( 
+           <Alert variant="danger" title="Error"> 
+             {error} 
+           </Alert> 
+         )} 
+         {message && ( 
+           <Alert variant="success" title="Info"> 
+             {message} 
+           </Alert> 
+         )} 
+ 
+         {/* LOGIN */} 
+         {mode === "login" && ( 
+           <form onSubmit={submitLogin}> 
+             <TextField 
+               id="login_username" 
+               label="Username" 
+               value={loginForm.username} 
+               onChange={(e) => setLoginForm((p) => ({ ...p, username: e.target.value }))} 
+               onBlur={() => setLoginTouched((p) => ({ ...p, username: true }))} 
+               error={loginErrors.username} 
+               touched={loginTouched.username} 
+               autoComplete="username" 
+             /> 
+ 
+             <TextField 
+               id="login_password" 
+               label="Password" 
+               type="password" 
+               value={loginForm.password} 
+               onChange={(e) => setLoginForm((p) => ({ ...p, password: e.target.value }))} 
+               onBlur={() => setLoginTouched((p) => ({ ...p, password: true }))} 
+               error={loginErrors.password} 
+               touched={loginTouched.password} 
+               autoComplete="current-password" 
+             /> 
+ 
+             <button className="btn btn-primary w-100" disabled={loading}> 
+               {loading ? ( 
+                 <span className="d-inline-flex align-items-center gap-2"> 
+                   <Spinner /> Signing in... 
+                 </span> 
+               ) : ( 
+                 "Sign in" 
+               )} 
+             </button> 
+ 
+             <div className="small text-muted mt-3"> 
+               After login it will redirect to: <code>{nextPath}</code> 
+             </div> 
+           </form> 
+         )} 
+ 
+         {/* REGISTER */} 
+         {mode === "register" && ( 
+           <form onSubmit={submitRegister}> 
+             <TextField 
+               id="reg_username" 
+               label="Username" 
+               value={regForm.username} 
+               onChange={(e) => setRegForm((p) => ({ ...p, username: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, username: true }))} 
+               error={regErrors.username} 
+               touched={regTouched.username} 
+               autoComplete="username" 
+             /> 
+ 
+             <TextField 
+               id="reg_email" 
+               label="Email (optional)" 
+               value={regForm.email} 
+               onChange={(e) => setRegForm((p) => ({ ...p, email: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, email: true }))} 
+               error={regErrors.email} 
+               touched={regTouched.email} 
+               autoComplete="email" 
+             /> 
+ 
+             <TextField 
+               id="reg_password1" 
+               label="Password" 
+               type="password" 
+               value={regForm.password1} 
+               onChange={(e) => setRegForm((p) => ({ ...p, password1: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, password1: true }))} 
+               error={regErrors.password1} 
+               touched={regTouched.password1} 
+             /> 
+ 
+             <TextField 
+               id="reg_password2" 
+               label="Confirm password" 
+               type="password" 
+               value={regForm.password2} 
+               onChange={(e) => setRegForm((p) => ({ ...p, password2: e.target.value }))} 
+               onBlur={() => setRegTouched((p) => ({ ...p, password2: true }))} 
+               error={regErrors.password2} 
+               touched={regTouched.password2} 
+             /> 
+ 
+             <button className="btn btn-primary w-100" disabled={loading}> 
+               {loading ? ( 
+                 <span className="d-inline-flex align-items-center gap-2"> 
+                   <Spinner /> Creating account... 
+                 </span> 
+               ) : ( 
+                 "Create account" 
+               )} 
+             </button> 
+           </form> 
+         )} 
+ 
+         {/* RECOVERY */} 
+         {mode === "recovery" && ( 
+           <div> 
+             {recStep === "request" && ( 
+               <form onSubmit={submitRecoveryRequest}> 
+                 <TextField 
+                   id="rec_email" 
+                   label="Email" 
+                   value={recReq.email} 
+                   onChange={(e) => setRecReq({ email: e.target.value })} 
+                   onBlur={() => setRecReqTouched({ email: true })} 
+                   error={recReqErrors.email} 
+                   touched={recReqTouched.email} 
+                   autoComplete="email" 
+                 /> 
+ 
+                 <button className="btn btn-primary w-100" disabled={loading}> 
+                   {loading ? ( 
+                     <span className="d-inline-flex align-items-center gap-2"> 
+                       <Spinner /> Requesting token... 
+                     </span> 
+                   ) : ( 
+                     "Request recovery token" 
+                   )} 
+                 </button> 
+               </form> 
+             )} 
+ 
+             {recStep === "confirm" && ( 
+               <form onSubmit={submitRecoveryConfirm}> 
+                 <TextField 
+                   id="rec_token" 
+                   label="Token" 
+                   value={recConf.token} 
+                   onChange={(e) => setRecConf((p) => ({ ...p, token: e.target.value }))} 
+                   onBlur={() => setRecConfTouched((p) => ({ ...p, token: true }))} 
+                   error={recConfErrors.token} 
+                   touched={recConfTouched.token} 
+                 /> 
+ 
+                 <TextField 
+                   id="rec_newpass" 
+                   label="New password" 
+                   type="password" 
+                   value={recConf.new_password} 
+                   onChange={(e) => setRecConf((p) => ({ ...p, new_password: e.target.value }))} 
+                   onBlur={() => setRecConfTouched((p) => ({ ...p, new_password: true }))} 
+                   error={recConfErrors.new_password} 
+                   touched={recConfTouched.new_password} 
+                 /> 
+ 
+                 <button className="btn btn-primary w-100" disabled={loading}> 
+                   {loading ? ( 
+                     <span className="d-inline-flex align-items-center gap-2"> 
+                       <Spinner /> Updating password... 
+                     </span> 
+                   ) : ( 
+                     "Confirm new password" 
+                   )} 
+                 </button> 
+ 
+                 <button 
+                   type="button" 
+                   className="btn btn-link mt-2" 
+                   onClick={() => setRecStep("request")} 
+                 > 
+                   Back to request token 
+                 </button> 
+               </form> 
+             )} 
+           </div> 
+         )} 
+       </div> 
+     </div> 
+   </div> 
+ ); 
+} 
+ 
+5) Perfil editable: 
+Analysis.jsx 
+�
+�
+ src/pages/Analysis.jsx 
+import { useMemo, useState } from "react"; 
+import Alert from "../components/ui/Alert"; 
+import Spinner from "../components/ui/Spinner"; 
+import { ApiError } from "../services/api"; 
+import { uploadCsv, plotMissing, plotHistogram, plotCorrelation } from "../services/analysis"; 
+ 
+function PlotCard({ title, image_base64 }) { 
+ return ( 
+   <div className="card shadow-sm"> 
+     <div className="card-body"> 
+       <h6 className="mb-3">{title}</h6> 
+       <img 
+         alt={title} 
+         className="img-fluid" 
+         src={`data:image/png;base64,${image_base64}`} 
+       /> 
+     </div> 
+   </div> 
+ ); 
+} 
+ 
+export default function Analysis() { 
+ const [file, setFile] = useState(null); 
+ const [dataset, setDataset] = useState(null); // {dataset_id, columns, numeric_columns...} 
+ 
+ const [uploading, setUploading] = useState(false); 
+ const [busy, setBusy] = useState({ missing: false, hist: false, corr: false }); 
+ 
+ const [error, setError] = useState(null); 
+ const [plots, setPlots] = useState([]); // array of {title, image_base64} 
+ 
+ const [histCol, setHistCol] = useState(""); 
+ 
+ const numericOptions = useMemo(() => dataset?.numeric_columns || [], [dataset]); 
+ 
+ async function onUpload(e) { 
+   e.preventDefault(); 
+   setError(null); 
+ 
+   if (!file) { 
+     setError("CSV file is required."); 
+     return; 
+   } 
+ 
+   try { 
+     setUploading(true); 
+     const res = await uploadCsv(file); 
+     setDataset(res); 
+     setPlots([]); 
+     setHistCol(res.numeric_columns?.[0] || ""); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setUploading(false); 
+   } 
+ } 
+ 
+ async function runMissing() { 
+   setError(null); 
+   if (!dataset?.dataset_id) return; 
+ 
+   try { 
+     setBusy((p) => ({ ...p, missing: true })); 
+     const res = await plotMissing(dataset.dataset_id); 
+     setPlots((p) => [...p, res]); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setBusy((p) => ({ ...p, missing: false })); 
+   } 
+ } 
+ 
+ async function runHistogram() { 
+   setError(null); 
+   if (!dataset?.dataset_id) return; 
+   if (!histCol) { 
+     setError("Select a numeric column for histogram."); 
+     return; 
+   } 
+ 
+   try { 
+     setBusy((p) => ({ ...p, hist: true })); 
+     const res = await plotHistogram(dataset.dataset_id, histCol); 
+     setPlots((p) => [...p, res]); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setBusy((p) => ({ ...p, hist: false })); 
+   } 
+ } 
+ 
+ async function runCorrelation() { 
+   setError(null); 
+   if (!dataset?.dataset_id) return; 
+ 
+   try { 
+     setBusy((p) => ({ ...p, corr: true })); 
+     const res = await plotCorrelation(dataset.dataset_id); 
+     setPlots((p) => [...p, res]); 
+   } catch (err) { 
+     setError(err instanceof ApiError ? err.message : "Network error"); 
+   } finally { 
+     setBusy((p) => ({ ...p, corr: false })); 
+   } 
+ } 
+ 
+ return ( 
+   <div className="container py-4" style={{ maxWidth: 1100 }}> 
+     <h2 className="mb-2">Dataset Analysis</h2> 
+     <p className="text-muted"> 
+       CSV is uploaded from the UI. Plot computation is performed on the backend (Python) 
+and rendered here. 
+     </p> 
+ 
+     {error && <Alert variant="danger" title="Error">{error}</Alert>} 
+ 
+     <div className="card shadow-sm mb-4"> 
+       <div className="card-body"> 
+         <h5 className="mb-3">Step 1 — Upload CSV</h5> 
+ 
+         <form onSubmit={onUpload} className="d-flex gap-2 align-items-center"> 
+           <input 
+             type="file" 
+             accept=".csv" 
+             className="form-control" 
+             onChange={(e) => setFile(e.target.files?.[0] || null)} 
+           /> 
+           <button className="btn btn-primary" disabled={uploading}> 
+             {uploading ? ( 
+               <span className="d-inline-flex align-items-center gap-2"> 
+                 <Spinner /> Uploading... 
+               </span> 
+             ) : ( 
+               "Upload" 
+             )} 
+           </button> 
+         </form> 
+ 
+         {dataset && ( 
+           <div className="mt-3 small"> 
+             <div><strong>Dataset ID:</strong> <code>{dataset.dataset_id}</code></div> 
+             <div><strong>Rows:</strong> {dataset.n_rows} | <strong>Cols:</strong> 
+{dataset.n_cols}</div> 
+             <div><strong>Numeric columns:</strong> {dataset.numeric_columns?.length || 
+0}</div> 
+           </div> 
+         )} 
+       </div> 
+     </div> 
+ 
+     <div className="card shadow-sm mb-4"> 
+       <div className="card-body"> 
+         <h5 className="mb-3">Step 2 — Generate plots</h5> 
+ 
+         {!dataset && ( 
+           <Alert variant="warning" title="Missing dataset"> 
+             Upload a CSV first. 
+           </Alert> 
+         )} 
+ 
+         {dataset && ( 
+           <> 
+             <div className="d-flex flex-wrap gap-2 align-items-center mb-3"> 
+               <button className="btn btn-outline-primary" onClick={runMissing} 
+disabled={busy.missing}> 
+                 {busy.missing ? ( 
+                   <span className="d-inline-flex align-items-center gap-2"> 
+                     <Spinner /> Generating missing plot... 
+                   </span> 
+                 ) : ( 
+                   "Plot 1 — Missing values" 
+                 )} 
+               </button> 
+ 
+               <div className="d-flex align-items-center gap-2"> 
+                 <select className="form-select" style={{ width: 260 }} value={histCol} 
+onChange={(e) => setHistCol(e.target.value)}> 
+                   <option value="">-- select numeric column --</option> 
+                   {numericOptions.map((c) => ( 
+                     <option key={c} value={c}>{c}</option> 
+                   ))} 
+                 </select> 
+ 
+                 <button className="btn btn-outline-primary" onClick={runHistogram} 
+disabled={busy.hist}> 
+                   {busy.hist ? ( 
+                     <span className="d-inline-flex align-items-center gap-2"> 
+                       <Spinner /> Generating histogram... 
+                     </span> 
+                   ) : ( 
+                     "Plot 2 — Histogram" 
+                   )} 
+                 </button> 
+               </div> 
+ 
+               <button className="btn btn-outline-primary" onClick={runCorrelation} 
+disabled={busy.corr}> 
+                 {busy.corr ? ( 
+                   <span className="d-inline-flex align-items-center gap-2"> 
+                     <Spinner /> Generating correlation... 
+                   </span> 
+                 ) : ( 
+                   "Plot 3 — Correlation heatmap" 
+                 )} 
+               </button> 
+             </div> 
+ 
+             <div className="small text-muted"> 
+               Nota: Cada equipo puede reemplazar estas gráficas por las propias de su proyecto 
+IA, manteniendo el flujo: 
+               botón → request al backend → response con imagen → render en React. 
+             </div> 
+           </> 
+         )} 
+       </div> 
+     </div> 
+ 
+     <h5 className="mb-3">Rendered plots</h5> 
+     {plots.length === 0 ? ( 
+       <Alert variant="info" title="No plots yet"> 
+         Generate at least 3 plots using the buttons above. 
+       </Alert> 
+     ) : ( 
+       <div className="row g-3"> 
+         {plots.map((p, idx) => ( 
+           <div className="col-md-6" key={idx}> 
+             <PlotCard title={p.title} image_base64={p.image_base64} /> 
+           </div> 
+         ))} 
+       </div> 
+     )} 
+   </div> 
+ ); 
+} 
+ 
+7) Rutas + Navbar 
+7.1 App.jsx (rutas públicas y protegidas) 
+�
+�
+ src/App.jsx 
+import { Routes, Route, Navigate } from "react-router-dom"; 
+import Navbar from "./components/Navbar"; 
+import ProtectedRoute from "./components/ProtectedRoute"; 
+ 
+import Access from "./pages/Access"; 
+import Dashboard from "./pages/Dashboard"; 
+import Profile from "./pages/Profile"; 
+import Analysis from "./pages/Analysis"; 
+ 
+export default function App() { 
+ return ( 
+   <div> 
+     <Navbar /> 
+ 
+     <Routes> 
+       <Route path="/" element={<Navigate to="/dashboard" replace />} /> 
+ 
+       {/* Público */} 
+       <Route path="/access" element={<Access />} /> 
+       <Route path="/login" element={<Navigate to="/access?mode=login" replace />} /> 
+ 
+       {/* Protegidas */} 
+       <Route 
+         path="/dashboard" 
+         element={ 
+           <ProtectedRoute> 
+             <Dashboard /> 
+           </ProtectedRoute> 
+         } 
+       /> 
+       <Route 
+         path="/profile" 
+         element={ 
+           <ProtectedRoute> 
+             <Profile /> 
+           </ProtectedRoute> 
+         } 
+       /> 
+       <Route 
+         path="/analysis" 
+         element={ 
+           <ProtectedRoute> 
+             <Analysis /> 
+           </ProtectedRoute> 
+         } 
+       /> 
+ 
+       <Route path="*" element={<p className="p-4">404 Not Found</p>} /> 
+     </Routes> 
+   </div> 
+ ); 
+} 
+7.2 Navbar (agregar link a Analysis) 
+�
+�
+ src/components/Navbar.jsx 
+import { NavLink, useNavigate } from "react-router-dom"; 
+import { useAuth } from "../context/AuthContext"; 
+ 
+export default function Navbar() { 
+ const { status, user, logout } = useAuth(); 
+ const navigate = useNavigate(); 
+ 
+ async function handleLogout() { 
+   await logout(); 
+   navigate("/access?mode=login", { replace: true }); 
+ } 
+ 
+ const linkClass = ({ isActive }) => 
+   `nav-link ${isActive ? "fw-semibold text-primary" : "text-dark"}`; 
+ 
+ return ( 
+   <nav className="navbar navbar-expand-lg bg-light border-bottom"> 
+     <div className="container"> 
+       <span className="navbar-brand">Portal IA</span> 
+ 
+       <div className="navbar-nav me-auto"> 
+         <NavLink to="/dashboard" className={linkClass}>Dashboard</NavLink> 
+         <NavLink to="/profile" className={linkClass}>Profile</NavLink> 
+         <NavLink to="/analysis" className={linkClass}>Analysis</NavLink> 
+       </div> 
+ 
+       <div className="d-flex align-items-center gap-3"> 
+         {status === "authed" ? ( 
+           <> 
+             <span className="small text-muted"> 
+               User: <strong>{user?.username}</strong> 
+             </span> 
+             <button className="btn btn-outline-secondary btn-sm" onClick={handleLogout}> 
+               Logout 
+             </button> 
+           </> 
+         ) : ( 
+           <NavLink className="btn btn-primary btn-sm" to="/access?mode=login"> 
+             Login 
+           </NavLink> 
+         )} 
+       </div> 
+     </div> 
+   </nav> 
+ ); 
+} 
+ 
+8) Pruebas obligatorias (Checklist) 
+El equipo debe demostrar: 
+A) Acceso 
+● Login correcto redirige a /dashboard 
+● Registro crea usuario y permite entrar 
+● Recovery: 
+○ request genera token (en DEBUG puede mostrarse), 
+○ confirm cambia password, 
+○ luego permite login con nuevo password. 
+B) Perfil 
+● /profile requiere sesión 
+● Editar + guardar muestra éxito 
+● Validación: 
+○ email inválido marca error 
+○ notes > 500 marca error 
+○ problem_type fuera de catálogo marca error 
+C) CSV + plots 
+● Subir CSV desde /analysis crea dataset_id 
+● Presionar 3 botones genera 3 gráficas 
+● Las gráficas aparecen como imágenes (base64) en la UI 
+● Si falta sesión, se bloquea el acceso a /analysis 
+9) Evidencias de entrega 
+● Capturas de: 
+○ Access (login/register/recovery) 
+○ Profile (read/edit) 
+○ Analysis (dataset cargado + 3 gráficas renderizadas) 
+● Video corto (3–5 min): 
+○ login → /analysis → upload CSV → click 3 botones → mostrar 3 plots 
+● Captura docker compose ps (servicios Up) 
+Nota final (para equipos con gráficas distintas) 
+Cada equipo puede cambiar el contenido de las gráficas según su análisis IA, pero debe 
+conservar la arquitectura: 
+● El backend genera plot (matplotlib) → retorna { title, image_base64 } 
+● El frontend recibe → renderiza <img src="data:image/png;base64,..."> 
+● Cada botón corresponde a una acción clara y comprobable 
+Si se requiere, también se puede extender el contrato para devolver: 
+● estadísticas numéricas (mean, std, class_balance) junto con la imagen, 
+● sin mover el cálculo al frontend.
